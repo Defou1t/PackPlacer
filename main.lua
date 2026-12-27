@@ -15,7 +15,7 @@ local addon = {
     name = "Pack Placer",
     author = "Ako/Defou1t",
     desc = "Shows on the ground where a trade pack will be put down.",
-    version = "0.20.2"
+    version = "0.21.0"
 }
 
 local DATA_FILE = "pack_placer_data.lua"
@@ -26,7 +26,10 @@ local DEBUG_FILE = "pack_placer_debug.lua"
 local C = {
     DOT = 6,               -- dot size, px
     STEP = 0.25,           -- metres between outline dots
-    POOL = 700,            -- dots drawn at most
+    POOL = 1000,           -- dots drawn at most
+    FIELD_RANGE = 5,       -- metres: scarecrow borders farther than this are not drawn
+    FIELD_SNAP = 8,        -- metres: "set here" puts a field on this world grid
+    MAX_FIELDS = 20,
     SPOTS_RANGE = 7,       -- metres: free spots are drawn around packs this close
     RANGE = 7,             -- metres: pack outlines farther than this are not drawn
     WALK_MIN = 0.15,       -- metres walked before the walking direction counts
@@ -72,6 +75,7 @@ local state = {
     calibrated = false,    -- Ahead / Right were fitted to a pack put down
     autoStamp = true,      -- stamp every pack you put down, at your feet
     stamps = {},           -- {x, y, z, a} packs already put down
+    fields = {},           -- {x, y, size}: scarecrow fields, x / y = south-west corner
     lifts = {},            -- [pack name] = metres you read higher carrying it
     x = 40, y = 300,       -- the small button
     compact = false,       -- the bar shows only the pack and On / Off
@@ -142,6 +146,7 @@ local function retire()
     hideDots()
     pcall(function() ui.bar:Show(false) end)
     pcall(function() ui.panel:Show(false) end)
+    pcall(function() ui.fieldWin:Show(false) end)
     log("An older copy switched itself off: a newer one is running.")
 end
 
@@ -161,7 +166,7 @@ local function load()
     local ok, loaded = pcall(api.File.Read, api.File, DATA_FILE)
     if not ok or type(loaded) ~= "table" then return end
     for key, value in pairs(state) do
-        if key ~= "stamps" and key ~= "packs" and type(loaded[key]) == type(value) then state[key] = loaded[key] end
+        if key ~= "stamps" and key ~= "packs" and key ~= "fields" and type(loaded[key]) == type(value) then state[key] = loaded[key] end
     end
     -- 0.1.0 started with a turning square; packs are fixed circles.
     if (tonumber(loaded.schema) or 1) < 2 then
@@ -206,6 +211,13 @@ local function load()
                 local z = tonumber(s.z)
                 if (tonumber(loaded.schema) or 1) < 3 then z = z + (tonumber(loaded.height) or -1) end
                 state.stamps[#state.stamps + 1] = {x = tonumber(s.x), y = tonumber(s.y), z = z, a = tonumber(s.a)}
+            end
+        end
+    end
+    if type(loaded.fields) == "table" then
+        for _, f in ipairs(loaded.fields) do
+            if type(f) == "table" and tonumber(f.x) and tonumber(f.y) and (f.size == 8 or f.size == 16) then
+                state.fields[#state.fields + 1] = {x = tonumber(f.x), y = tonumber(f.y), size = f.size}
             end
         end
     end
@@ -653,16 +665,21 @@ local function outline(cx, cy, a)
     return pts
 end
 
-local function dot(sx, sy, r, g, b, a)
+local function dot(sx, sy, r, g, b, a, size)
+    size = size or C.DOT
     if used >= C.POOL then return end
     used = used + 1
     local d = ui.dots[used]
     local scale = ui.uiScale or 1
-    local left, top = sx / scale - C.DOT / 2, sy / scale - C.DOT / 2
+    local left, top = sx / scale - size / 2, sy / scale - size / 2
     if d.lastX ~= left or d.lastY ~= top then
         d:RemoveAllAnchors()
         d:AddAnchor("TOPLEFT", "UIParent", left, top)
         d.lastX, d.lastY = left, top
+    end
+    if (d.size or C.DOT) ~= size then
+        d:SetExtent(size, size)
+        d.size = size
     end
     if d.r ~= r or d.g ~= g or d.b ~= b or d.a ~= a then
         pcall(function() d.fill:SetColor(r, g, b, a) end)
@@ -671,10 +688,10 @@ local function dot(sx, sy, r, g, b, a)
     if not d.shown then d:Show(true) d.shown = true end
 end
 
-local function drawPoints(pts, z, r, g, b, a)
+local function drawPoints(pts, z, r, g, b, a, size)
     for _, p in ipairs(pts) do
         local sx, sy = project(p[1], p[2], z)
-        if sx and sx > 0 and sy > 0 and sx < ui.screenW and sy < ui.screenH then dot(sx, sy, r, g, b, a) end
+        if sx and sx > 0 and sy > 0 and sx < ui.screenW and sy < ui.screenH then dot(sx, sy, r, g, b, a, size) end
     end
 end
 
@@ -712,6 +729,91 @@ local function near(x, y, px, py)
     return dx * dx + dy * dy <= C.RANGE * C.RANGE
 end
 
+-- Scarecrow fields. The game shows a field's border only while you hold a
+-- sapling, and addons cannot switch that on, so it is drawn here. Measured
+-- on a game screenshot (2026-12-25): the game's red marks stand in the middle
+-- of the outermost 1 x 1 m cells of an 8 x 8 m field, which lies along the
+-- compass on whole metres (corner x 3240, y 4304 - both multiples of 8, so
+-- "set here" tries that grid first and the arrows move it by 1 m).
+local function fieldDistance(f, px, py)
+    local dx = math.max(f.x - px, 0, px - f.x - f.size)
+    local dy = math.max(f.y - py, 0, py - f.y - f.size)
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+-- The field you stand in, or the nearest one whose border is drawn.
+local function currentField()
+    local px, py = playerPos()
+    if not px then return nil end
+    local best, bestD
+    for i, f in ipairs(state.fields) do
+        local d = fieldDistance(f, px, py)
+        if d <= C.FIELD_RANGE and (not bestD or d < bestD) then best, bestD = i, d end
+    end
+    return best
+end
+
+local function setField(size)
+    local px, py = playerPos()
+    if not px then return end
+    local snap = C.FIELD_SNAP
+    -- the cell of the grid with your place nearest to its middle
+    local x = math.floor((px - size / 2) / snap + 0.5) * snap
+    local y = math.floor((py - size / 2) / snap + 0.5) * snap
+    -- fields never overlap: the new one replaces what it covers
+    for i = #state.fields, 1, -1 do
+        local f = state.fields[i]
+        if f.x < x + size and x < f.x + f.size and f.y < y + size and y < f.y + f.size then
+            table.remove(state.fields, i)
+        end
+    end
+    table.insert(state.fields, {x = x, y = y, size = size})
+    while #state.fields > C.MAX_FIELDS do table.remove(state.fields, 1) end
+    note(string.format("field %dx%d set at x %d y %d, you at %.2f %.2f", size, size, x, y, px, py))
+    saveLater()
+end
+
+local function moveField(dx, dy)
+    local f = state.fields[currentField() or 0]
+    if not f then return end
+    f.x, f.y = f.x + dx, f.y + dy
+    note(string.format("field %dx%d moved to x %d y %d", f.size, f.size, f.x, f.y))
+    saveLater()
+end
+
+local function removeField()
+    local i = currentField()
+    if not i then return end
+    table.remove(state.fields, i)
+    saveLater()
+end
+
+local function squarePoints(x, y, len, step)
+    local pts = {}
+    for k = 0, math.floor(len / step + 0.5) - 1 do
+        local t = k * step
+        pts[#pts + 1] = {x + t, y}
+        pts[#pts + 1] = {x + len, y + t}
+        pts[#pts + 1] = {x + len - t, y + len}
+        pts[#pts + 1] = {x, y + len - t}
+    end
+    return pts
+end
+
+local function drawFields(px, py, z)
+    for _, f in ipairs(state.fields) do
+        if fieldDistance(f, px, py) <= C.FIELD_RANGE then
+            -- the edge itself, then the marks where the game puts them
+            drawPoints(squarePoints(f.x, f.y, f.size, 0.5), z, 1, 0.25, 0.2, 0.8, 4)
+            drawPoints(squarePoints(f.x + 0.5, f.y + 0.5, f.size - 1, 1), z, 1, 0.6, 0.6, 0.95, 11)
+        end
+    end
+end
+
+local function isOpen(win)
+    return win and win.IsVisible and win:IsVisible() and true or false
+end
+
 local function draw()
     used = 0
     if state.on then
@@ -726,6 +828,10 @@ local function draw()
             local cx, cy = packSpot(px, py, angle)
             local a = gridAngle()
             ui.current = {x = cx, y = cy, z = pz, a = a}
+
+            if not state.onlyCarrying or carrying() or isOpen(ui.panel) or isOpen(ui.fieldWin) then
+                drawFields(px, py, pz)
+            end
 
             -- Free spots next to stamped packs (only the ones nobody took).
             -- Each free spot is a blue cross; only the one nearest to your
@@ -787,7 +893,7 @@ local function draw()
             ui.matchSpot = match and {x = matchX, y = matchY} or nil
             ui.matchD2 = nil
 
-            local panelOpen = ui.panel and ui.panel.IsVisible and ui.panel:IsVisible()
+            local panelOpen = isOpen(ui.panel)
             if not state.onlyCarrying or carrying() or panelOpen then
                 local r, g, b = 1, 0.85, 0.2
                 if match then r, g, b = 0.2, 1, 0.3 end
@@ -883,6 +989,11 @@ local function refreshPanel()
         ui.moreBtn:SetText(state.compact and ">" or "<")
     end)
     if ui.layoutBar then ui.layoutBar() end
+    if ui.fieldLabel then
+        local f = state.fields[currentField() or 0]
+        ui.fieldLabel:SetText(f and string.format("This field: %dx%d, corner x %d y %d", f.size, f.size, f.x, f.y)
+            or "No field set here.")
+    end
     local p = ui.p
     if not p then return end
     p.onBtn:SetText(state.on and "Outline: On" or "Outline: Off")
@@ -1049,6 +1160,46 @@ local function togglePanel()
     ui.panel:Show(not open)
 end
 
+-- The small "Scarecrow field" window (F on the bar).
+local FIELD_W, FIELD_H = 300, 196
+local function createFieldWindow()
+    local win = api.Interface:CreateEmptyWindow("pack_placer_field" .. idSuffix, "UIParent")
+    win:SetExtent(FIELD_W, FIELD_H)
+    local paper = win:CreateColorDrawable(0.93, 0.86, 0.69, 0.97, "background")
+    paper:AddAnchor("TOPLEFT", win, 0, 0)
+    paper:AddAnchor("BOTTOMRIGHT", win, 0, 0)
+    win:RemoveAllAnchors()
+    -- above the bar, or below it when there is no room
+    local y = state.y - FIELD_H - 6
+    win:AddAnchor("TOPLEFT", "UIParent", state.x, y >= 0 and y or state.y + 42)
+    pcall(function() win:EnableDrag(true) end)
+    win:SetHandler("OnDragStart", guarded(function() win:StartMoving() end))
+    win:SetHandler("OnDragStop", guarded(function() win:StopMovingOrSizing() end))
+    makeLabel(win, "pf_title", "Scarecrow field", 12, 8, FIELD_W - 50, 26, 18, ALIGN and ALIGN.CENTER)
+    makeButton(win, "pf_close", "X", FIELD_W - 34, 6, 27, 27, function() win:Show(false) end)
+    makeLabel(win, "pf_help", "Stand in the middle of the field:", 14, 38, FIELD_W - 28, 18, 13)
+    makeButton(win, "pf_set8", "Set 8x8 here", 12, 58, 134, 28, function() setField(8) refreshPanel() end)
+    makeButton(win, "pf_set16", "Set 16x16 here", 154, 58, 134, 28, function() setField(16) refreshPanel() end)
+    makeLabel(win, "pf_help2", "Move the border by 1 m:", 14, 92, FIELD_W - 28, 18, 13)
+    local moves = {{"N", 0, 1}, {"S", 0, -1}, {"W", -1, 0}, {"E", 1, 0}}
+    for i, m in ipairs(moves) do
+        makeButton(win, "pf_" .. m[1], m[1], 12 + (i - 1) * 40, 112, 36, 28, function()
+            moveField(m[2], m[3])
+            refreshPanel()
+        end)
+    end
+    makeButton(win, "pf_remove", "Remove", 188, 112, 100, 28, function() removeField() refreshPanel() end)
+    ui.fieldLabel = makeLabel(win, "pf_state", "", 14, 148, FIELD_W - 28, 18, 13)
+    makeLabel(win, "pf_help3", "Shown with a pack on your back.", 14, 168, FIELD_W - 28, 18, 12)
+    win:Show(false)
+    ui.fieldWin = win
+end
+
+local function toggleFieldWindow()
+    if not ui.fieldWin then createFieldWindow() end
+    ui.fieldWin:Show(not isOpen(ui.fieldWin))
+end
+
 local function keyDown()
     local ok, down = pcall(function() return api.Input:IsControlKeyDown() end)
     return ok and down == true
@@ -1198,15 +1349,16 @@ local function setPackIcon()
 end
 ui.setPackIcon = setPackIcon
 
--- The bar: [pack] [On] [<] then, unless folded: [shape] C U R O * compass.
+-- The bar: [pack] [On] [<] then, unless folded: [shape] C U R O F * compass.
 --   pack  left click: put the pack down; right click: settings
 --   On    the outline and the grid on / off
 --   <  >  fold / unfold the rest
 --   [ ]   square outline and grid / ( ) round outline and honeycomb grid
 --   C clear all stamps, U undo (newest first), R redo, O remove the oldest
+--   F     scarecrow field: its border on the ground
 --   *     settings
 -- Ctrl + drag moves it.
-local BAR_H, FOLDED_W, FULL_W = 36, 98, 392
+local BAR_H, FOLDED_W, FULL_W = 36, 98, 420
 
 local function createButton()
     local win = api.Interface:CreateEmptyWindow("pack_placer_bar" .. idSuffix, "UIParent")
@@ -1291,6 +1443,7 @@ local function createButton()
         {"pack_placer_undo", "U", undoStamp},
         {"pack_placer_redo", "R", redoStamp},
         {"pack_placer_oldest", "O", dropOldest},
+        {"pack_placer_fieldbtn", "F", function() toggleFieldWindow() end},
         {"pack_placer_gear", "*", function() togglePanel() end},
     }
     for i, l in ipairs(letters) do
@@ -1303,7 +1456,7 @@ local function createButton()
     local label = win:CreateChildWidget("label", "pack_placer_compass" .. idSuffix, 0, true)
     label:SetExtent(110, 24)
     label:RemoveAllAnchors()
-    label:AddAnchor("TOPLEFT", win, 280, 6)
+    label:AddAnchor("TOPLEFT", win, 308, 6)
     pcall(function()
         label.style:SetAlign(ALIGN.LEFT)
         label.style:SetFontSize(15)
@@ -1405,6 +1558,7 @@ local function onUpdate()
     if ms - (ui.measureMs or 0) >= 200 then
         ui.measureMs = ms
         refreshMeasure()
+        if isOpen(ui.fieldWin) then refreshPanel() end
         -- Turning with A / D moves the camera but not you: the facing from
         -- your last step may be stale, a step forward fixes it.
         ui.turned = nil
@@ -1462,6 +1616,7 @@ local function OnUnload()
     hideDots()
     pcall(function() ui.bar:Show(false) end)
     pcall(function() ui.panel:Show(false) end)
+    pcall(function() ui.fieldWin:Show(false) end)
     if dirty then writeNow() end
 end
 

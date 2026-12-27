@@ -1,4 +1,4 @@
-Pack Placer 0.20.2 (beta) - Ako/Defou1t
+Pack Placer 0.21.0 (beta) - Ako/Defou1t
 
 Draws on the ground where a trade pack will land when you put it down, and
 free spots right next to packs already put down.
@@ -12,6 +12,7 @@ The bar (Ctrl + drag moves it; settings also open from the Addons window):
   [ ]/( ) square outline + square grid / round outline + honeycomb grid.
   C       clear all stamps.         U  undo: newest stamp first (3-2-1).
   R       redo what C / U / O took. O  remove the oldest stamp (1-2-3).
+  F       scarecrow field: draws its border (see below).
   *       settings.
   compass where the addon thinks you face (N 0, E 90, S 180, W 270 deg).
 
@@ -38,6 +39,16 @@ First time:
 Then: the yellow outline is where the next pack goes. Every pack you put
 down is stamped by itself; blue crosses mark the free spots next to it.
 When the outline turns green you stand right - put the pack down.
+
+Scarecrow field (F):
+The game shows a field's border only while you hold a sapling, and addons
+cannot switch it on, so the addon draws the same border itself.
+1. Stand in the middle of the field, press F, then "Set 8x8 here" (or 16x16).
+2. Hold a sapling once to see the game's red marks. If the addon's marks are
+   off, move them with N / S / W / E (1 m a press).
+The field is remembered (up to 20) and drawn with a pack on your back, within
+5 m of it. Big pink marks = where the game puts its own, thin red line = the
+field's edge, half a metre further out. Fields lie along the compass.
 
 Settings:
 - Shape: circle / square (the outline).
